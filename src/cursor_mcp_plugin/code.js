@@ -180,6 +180,10 @@ async function handleCommand(command, params) {
       return await setTextContent(params);
     case "clone_node":
       return await cloneNode(params);
+    case "create_component_from_node":
+      return await createComponentFromNode(params);
+    case "combine_as_variants":
+      return await combineAsVariants(params);
     case "scan_text_nodes":
       return await scanTextNodes(params);
     case "set_multiple_text_contents":
@@ -2111,6 +2115,66 @@ const setCharactersWithSmartMatchFont = async (
 };
 
 // Add the cloneNode function implementation
+// Turns existing nodes (usually frames) into main components, in place: same position,
+// parent, layers and auto layout. Returns the new component IDs in the given order.
+async function createComponentFromNode(params) {
+  const { nodeIds } = params || {};
+  if (!Array.isArray(nodeIds) || nodeIds.length === 0) {
+    throw new Error("Missing nodeIds parameter");
+  }
+  const results = [];
+  for (const nodeId of nodeIds) {
+    const node = await figma.getNodeByIdAsync(nodeId);
+    if (!node) {
+      results.push({ nodeId, success: false, error: `Node not found with ID: ${nodeId}` });
+      continue;
+    }
+    if (node.type === "COMPONENT") {
+      results.push({ nodeId, success: true, id: node.id, name: node.name, alreadyComponent: true });
+      continue;
+    }
+    if (node.type === "PAGE" || node.type === "DOCUMENT" || node.type === "SECTION") {
+      results.push({ nodeId, success: false, error: `Cannot make a component from a ${node.type}` });
+      continue;
+    }
+    try {
+      const component = figma.createComponentFromNode(node);
+      results.push({ nodeId, success: true, id: component.id, name: component.name, key: component.key });
+    } catch (error) {
+      results.push({ nodeId, success: false, error: error && error.message ? error.message : String(error) });
+    }
+  }
+  return {
+    success: results.every((r) => r.success),
+    created: results.filter((r) => r.success).length,
+    results,
+  };
+}
+
+// Combines main components into one component set (variants). Each component's name should
+// use variant syntax, e.g. "State=Default" and "State=Selected".
+async function combineAsVariants(params) {
+  const { componentIds, name } = params || {};
+  if (!Array.isArray(componentIds) || componentIds.length < 1) {
+    throw new Error("Missing componentIds parameter");
+  }
+  const components = [];
+  for (const id of componentIds) {
+    const node = await figma.getNodeByIdAsync(id);
+    if (!node) throw new Error(`Node not found with ID: ${id}`);
+    if (node.type !== "COMPONENT") throw new Error(`Node ${id} is a ${node.type}, not a COMPONENT`);
+    components.push(node);
+  }
+  const parent = components[0].parent || figma.currentPage;
+  const set = figma.combineAsVariants(components, parent);
+  if (name) set.name = name;
+  return {
+    id: set.id,
+    name: set.name,
+    variants: set.children.map((child) => ({ id: child.id, name: child.name })),
+  };
+}
+
 async function cloneNode(params) {
   const { nodeId, x, y } = params || {};
 
