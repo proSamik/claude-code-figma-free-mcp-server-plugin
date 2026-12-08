@@ -846,6 +846,62 @@ server.tool(
   }
 );
 
+// Create Component From Node Tool
+server.tool(
+  "create_component_from_node",
+  "Turn existing nodes (usually frames) into main components in place, keeping their position, parent, layers and auto layout. Use it to build a component library from frames, then place them with create_component_instance.",
+  {
+    nodeIds: z.array(z.string()).min(1).describe("IDs of the nodes to convert, e.g. frames built with create_frame"),
+  },
+  async ({ nodeIds }: any) => {
+    try {
+      const result = await sendCommandToFigma("create_component_from_node", { nodeIds }) as {
+        created: number;
+        results: Array<{ nodeId: string; success: boolean; id?: string; name?: string; error?: string; alreadyComponent?: boolean }>;
+      };
+      const lines = result.results.map((r) =>
+        r.success
+          ? `${r.nodeId} → component "${r.name}" (${r.id})${r.alreadyComponent ? " (already a component)" : ""}`
+          : `${r.nodeId} → failed: ${r.error}`
+      );
+      return {
+        content: [{ type: "text", text: `Created ${result.created} of ${nodeIds.length} components:\n${lines.join("\n")}` }],
+      };
+    } catch (error) {
+      return {
+        content: [{ type: "text", text: `Error creating components: ${error instanceof Error ? error.message : String(error)}` }],
+      };
+    }
+  }
+);
+
+// Combine As Variants Tool
+server.tool(
+  "combine_as_variants",
+  "Combine main components into one component set (variants). Name each component in variant form first, e.g. \"State=Default\" and \"State=Selected\".",
+  {
+    componentIds: z.array(z.string()).min(1).describe("IDs of the main components to combine"),
+    name: z.string().optional().describe("Name for the component set, e.g. \"Scene Tile\""),
+  },
+  async ({ componentIds, name }: any) => {
+    try {
+      const result = await sendCommandToFigma("combine_as_variants", { componentIds, name }) as {
+        id: string; name: string; variants: Array<{ id: string; name: string }>;
+      };
+      return {
+        content: [{
+          type: "text",
+          text: `Created component set "${result.name}" (${result.id}) with variants:\n${result.variants.map((v) => `${v.name} (${v.id})`).join("\n")}`,
+        }],
+      };
+    } catch (error) {
+      return {
+        content: [{ type: "text", text: `Error combining variants: ${error instanceof Error ? error.message : String(error)}` }],
+      };
+    }
+  }
+);
+
 // Resize Node Tool
 server.tool(
   "resize_node",
@@ -2950,6 +3006,8 @@ type FigmaCommand =
   | "join"
   | "set_corner_radius"
   | "clone_node"
+  | "create_component_from_node"
+  | "combine_as_variants"
   | "set_text_content"
   | "scan_text_nodes"
   | "set_multiple_text_contents"
@@ -3077,6 +3135,13 @@ type CommandParams = {
     nodeId: string;
     x?: number;
     y?: number;
+  };
+  create_component_from_node: {
+    nodeIds: string[];
+  };
+  combine_as_variants: {
+    componentIds: string[];
+    name?: string;
   };
   set_text_content: {
     nodeId: string;
