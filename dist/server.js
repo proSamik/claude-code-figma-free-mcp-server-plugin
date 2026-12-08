@@ -980,6 +980,53 @@ server.tool(
   }
 );
 server.tool(
+  "create_component_from_node",
+  "Turn existing nodes (usually frames) into main components in place, keeping their position, parent, layers and auto layout. Use it to build a component library from frames, then place them with create_component_instance.",
+  {
+    nodeIds: z.array(z.string()).min(1).describe("IDs of the nodes to convert, e.g. frames built with create_frame")
+  },
+  async ({ nodeIds }) => {
+    try {
+      const result = await sendCommandToFigma("create_component_from_node", { nodeIds });
+      const lines = result.results.map(
+        (r) => r.success ? `${r.nodeId} \u2192 component "${r.name}" (${r.id})${r.alreadyComponent ? " (already a component)" : ""}` : `${r.nodeId} \u2192 failed: ${r.error}`
+      );
+      return {
+        content: [{ type: "text", text: `Created ${result.created} of ${nodeIds.length} components:
+${lines.join("\n")}` }]
+      };
+    } catch (error) {
+      return {
+        content: [{ type: "text", text: `Error creating components: ${error instanceof Error ? error.message : String(error)}` }]
+      };
+    }
+  }
+);
+server.tool(
+  "combine_as_variants",
+  'Combine main components into one component set (variants). Name each component in variant form first, e.g. "State=Default" and "State=Selected".',
+  {
+    componentIds: z.array(z.string()).min(1).describe("IDs of the main components to combine"),
+    name: z.string().optional().describe('Name for the component set, e.g. "Scene Tile"')
+  },
+  async ({ componentIds, name }) => {
+    try {
+      const result = await sendCommandToFigma("combine_as_variants", { componentIds, name });
+      return {
+        content: [{
+          type: "text",
+          text: `Created component set "${result.name}" (${result.id}) with variants:
+${result.variants.map((v) => `${v.name} (${v.id})`).join("\n")}`
+        }]
+      };
+    } catch (error) {
+      return {
+        content: [{ type: "text", text: `Error combining variants: ${error instanceof Error ? error.message : String(error)}` }]
+      };
+    }
+  }
+);
+server.tool(
   "resize_node",
   "Resize a node in Figma",
   {
