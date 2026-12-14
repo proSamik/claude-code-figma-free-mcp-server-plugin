@@ -32,7 +32,7 @@ This is a fork of [grab/cursor-talk-to-figma-mcp](https://github.com/grab/cursor
 | Scans | Temporary highlight could leave nodes recoloured | No highlight |
 | Exports | `export_node_as_image` ignored the format | Uses the requested format (PNG/JPG/SVG/PDF) |
 | Headless server | – | `deploy/linux/`: Xvfb + figma-linux + systemd + watchdog, sign-in without a screen |
-| Tests | – | 43 unit + end-to-end tests (`bun run test`) |
+| Tests | – | 85 unit + end-to-end tests (`bun run test`) |
 
 ## Quick start (your own computer)
 
@@ -240,16 +240,18 @@ The MCP server provides the following tools for interacting with Figma:
 
 ### Creating Elements
 
-- `create_rectangle` - Create a new rectangle with position, size, and optional name
-- `create_frame` - Create a new frame with position, size, and optional name
+- `create_rectangle` - Create a new rectangle with position, size, and optional name; optional `pageId` (used when there is no `parentId`), and the result names the page it landed on
+- `create_frame` - Create a new frame with position, size, and optional name; optional `pageId` like `create_rectangle`
 - `create_section` - Create a section to group related content on the canvas
-- `create_text` - Create a new text node with customizable font properties
+- `create_text` - Create a new text node: any installed or Google font via `fontFamily` + `fontStyle` (e.g. `"Montserrat"`, `"Bold"`, default Inter; `fontWeight` still works), falls back to the closest style or Inter with a warning in the result; optional `pageId`
 
 ### Modifying text content
 
 - `scan_text_nodes` - Scan text nodes with intelligent chunking for large designs
 - `set_text_content` - Set the text content of a single text node
 - `set_multiple_text_contents` - Batch update multiple text nodes efficiently
+- `set_text_style` - Change font family/style, size, `lineHeight` (`40`, `"120%"`, `"AUTO"`), `letterSpacing` (`1`, `"-2%"`) and `textAlign` of an existing text node
+- `set_text_range_fill` - Colour characters `start`..`end` of a text node (RGBA), or several `ranges` in one call
 
 ### Auto Layout & Spacing
 
@@ -264,17 +266,19 @@ The MCP server provides the following tools for interacting with Figma:
 - `set_fill_color` - Set the fill color of a node (RGBA)
 - `set_stroke_color` - Set the stroke color and weight of a node
 - `set_corner_radius` - Set the corner radius of a node with optional per-corner control
-- `set_image_fill` - Fill a node with an image from a local file path, URL, or base64 data (FILL, FIT, CROP, or TILE)
+- `set_image_fill` - Fill a node with an image from a local file path, URL, or base64 data (FILL, FIT, CROP, or TILE). PNG/JPEG over Figma's 4096 px limit are downscaled on the server first (aspect kept); the result reports the original and sent sizes
+- `set_hyperlink` - Link a text (or a character range) to a URL, or give any other node an on-click open-link action
 
 ### Layout & Organization
 
-- `move_node` - Move a node to a new position
+- `move_node` - Move a node to a new position (parent-relative, or page coordinates with `absolute: true`)
+- `set_rotation` - Rotate a node to an angle around its centre (the visual centre stays put)
 - `resize_node` - Resize a node with new dimensions
 - `delete_node` - Delete a node
 - `delete_multiple_nodes` - Delete multiple nodes at once efficiently
-- `clone_node` - Create a copy of an existing node with optional position offset
+- `clone_node` - Copy a node, optionally straight into another parent (`parentId`, a frame or a page) at `x`/`y` (`absolute: true` for page coordinates)
 - `rename_node` - Rename a node
-- `set_parent` - Move a node into a new parent (section, frame or group), preserving its absolute position by default
+- `set_parent` - Move a node into a new parent (section, frame, group or page), preserving its page position by default; `x`/`y` are parent-relative, or page coordinates with `absolute: true`
 
 ### Components & Styles
 
@@ -364,6 +368,8 @@ bun run test   # builds, then runs unit tests and an end-to-end test
 
 The end-to-end test starts the relay on a random free port, runs the built MCP server
 against it, and runs the real `code.js` and `ui.html` script with a fake Figma API.
+The plugin handlers for rotation, coordinates, cloning, fonts and text ranges are also
+run directly against a small fake scene graph (`tests/helpers/fake_scene.ts`).
 
 ## Best Practices
 
