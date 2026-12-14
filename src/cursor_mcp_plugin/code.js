@@ -276,12 +276,39 @@ async function handleCommand(command, params) {
       return await createSection(params);
     case "set_parent":
       return await setParent(params);
+    case "set_hyperlink":
+      return await setHyperlink(params);
     default:
       throw new Error(`Unknown command: ${command}`);
   }
 }
 
 // Command implementations
+
+// Text: a real hyperlink on the whole text (or start..end), clickable in the editor.
+// Other nodes: an "open link" on-click prototype action (works in Present / view mode).
+async function setHyperlink(params) {
+  const { nodeId, url, start, end, underline } = params || {};
+  if (!nodeId) throw new Error("Missing nodeId parameter");
+  const node = await figma.getNodeByIdAsync(nodeId);
+  if (!node) throw new Error(`Node not found with ID: ${nodeId}`);
+  if (node.type === "TEXT") {
+    const s = typeof start === "number" ? start : 0;
+    const e = typeof end === "number" ? end : node.characters.length;
+    const fonts = node.getRangeAllFontNames(s, e);
+    for (const f of fonts) await figma.loadFontAsync(f);
+    node.setRangeHyperlink(s, e, url ? { type: "URL", value: url } : null);
+    if (underline !== false && url) node.setRangeTextDecoration(s, e, "UNDERLINE");
+    return { id: node.id, name: node.name, type: "TEXT", url: url || null, start: s, end: e };
+  }
+  if (!("setReactionsAsync" in node)) throw new Error(`Node can't take a link: ${node.type}`);
+  const others = (node.reactions || []).filter((r) => !(r.trigger && r.trigger.type === "ON_CLICK"));
+  const reactions = url
+    ? others.concat([{ trigger: { type: "ON_CLICK" }, actions: [{ type: "URL", url, openInNewTab: true }] }])
+    : others;
+  await node.setReactionsAsync(reactions);
+  return { id: node.id, name: node.name, type: node.type, url: url || null, prototypeAction: true };
+}
 
 async function getDocumentInfo() {
   await figma.currentPage.loadAsync();
