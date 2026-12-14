@@ -276,12 +276,363 @@ async function handleCommand(command, params) {
       return await createSection(params);
     case "set_parent":
       return await setParent(params);
+    case "set_hyperlink":
+      return await setHyperlink(params);
+    case "set_rotation":
+      return await setRotation(params);
+    case "set_text_style":
+      return await setTextStyle(params);
+    case "set_text_range_fill":
+      return await setTextRangeFill(params);
     default:
       throw new Error(`Unknown command: ${command}`);
   }
 }
 
 // Command implementations
+
+// --- Shared helpers: pages, coordinates, fonts ---
+
+// The page a node lives on, as { pageId, pageName } for results.
+function pageInfoOf(node) {
+  const page = getPageOf(node);
+  return page ? { pageId: page.id, pageName: page.name } : {};
+}
+
+// Where a new node goes: parentId wins, else pageId, else the open page.
+async function resolveCreateParent(parentId, pageId) {
+  if (parentId) {
+    const parentNode = await figma.getNodeByIdAsync(parentId);
+    if (!parentNode) {
+      throw new Error(`Parent node not found with ID: ${parentId}`);
+    }
+    if (!("appendChild" in parentNode)) {
+      throw new Error(`Parent node does not support children: ${parentId}`);
+    }
+    return parentNode;
+  }
+  if (pageId) {
+    const page = await figma.getNodeByIdAsync(pageId);
+    if (!page) {
+      throw new Error(`Page not found with ID: ${pageId}`);
+    }
+    if (page.type !== "PAGE") {
+      throw new Error(`Node ${pageId} is ${page.type}, not a PAGE`);
+    }
+    if (typeof page.loadAsync === "function") await page.loadAsync();
+    return page;
+  }
+  return figma.currentPage;
+}
+
+// The node whose coordinate space a child's x/y are in. Groups and boolean
+// operations have no space of their own: their children use the next one up.
+function coordinateSpaceOf(parent) {
+  let space = parent;
+  while (space && (space.type === "GROUP" || space.type === "BOOLEAN_OPERATION")) {
+    space = space.parent;
+  }
+  return space;
+}
+
+// Converts a page point into the local x/y of a child of `parent`.
+function pageToLocal(parent, pageX, pageY) {
+  const space = coordinateSpaceOf(parent);
+  if (!space || space.type === "PAGE" || space.type === "DOCUMENT" || !("absoluteTransform" in space)) {
+    return { x: pageX, y: pageY };
+  }
+  const m = space.absoluteTransform; // [[a, c, e], [b, d, f]]
+  const a = m[0][0], c = m[0][1], e = m[0][2];
+  const b = m[1][0], d = m[1][1], f = m[1][2];
+  const det = a * d - c * b;
+  if (!det) throw new Error(`Parent ${space.id} has a degenerate transform`);
+  const dx = pageX - e;
+  const dy = pageY - f;
+  return { x: (d * dx - c * dy) / det, y: (-b * dx + a * dy) / det };
+}
+
+// Page position of a node's origin (its x/y point), or null if it has none.
+function absolutePositionOf(node) {
+  if (!("absoluteTransform" in node) || !node.absoluteTransform) return null;
+  return { x: node.absoluteTransform[0][2], y: node.absoluteTransform[1][2] };
+}
+
+function placeAtPagePosition(node, pageX, pageY) {
+  const local = pageToLocal(node.parent, pageX, pageY);
+  node.x = local.x;
+  node.y = local.y;
+}
+
+const FONT_WEIGHT_STYLES = {
+  100: "Thin",
+  200: "Extra Light",
+  300: "Light",
+  400: "Regular",
+  500: "Medium",
+  600: "Semi Bold",
+  700: "Bold",
+  800: "Extra Bold",
+  900: "Black",
+};
+
+function styleForWeight(weight) {
+  return FONT_WEIGHT_STYLES[weight] || "Regular";
+}
+
+function normalizeStyleName(style) {
+  return String(style || "").toLowerCase().replace(/[\s_-]+/g, "");
+}
+
+function weightOfStyle(style) {
+  const s = normalizeStyleName(style);
+  const table = [
+    ["extralight", 200], ["ultralight", 200], ["semibold", 600], ["demibold", 600],
+    ["extrabold", 800], ["ultrabold", 800], ["thin", 100], ["hairline", 100],
+    ["light", 300], ["medium", 500], ["bold", 700], ["black", 900], ["heavy", 900],
+  ];
+  for (const [name, weight] of table) {
+    if (s.indexOf(name) !== -1) return weight;
+  }
+  return 400;
+}
+
+// Loads family/style. If that exact font is missing, tries the closest style of
+// the same family, then Inter. Returns { fontName, warning? }.
+async function loadFontWithFallback(family, style) {
+  const wanted = { family, style };
+  try {
+    await figma.loadFontAsync(wanted);
+    return { fontName: wanted };
+  } catch (error) {
+    // fall through to the closest available match
+  }
+
+  let available = [];
+  try {
+    available = await figma.listAvailableFontsAsync();
+  } catch (error) {
+    available = [];
+  }
+  const familyLower = String(family).toLowerCase();
+  const sameFamily = available
+    .map((f) => f.fontName)
+    .filter((f) => f && String(f.family).toLowerCase() === familyLower);
+  if (sameFamily.length) {
+    const wantItalic = /italic|oblique/i.test(style);
+    const wantWeight = weightOfStyle(style);
+    const exact = sameFamily.find((f) => normalizeStyleName(f.style) === normalizeStyleName(style));
+    const ranked = exact
+      ? [exact]
+      : sameFamily.slice().sort((x, y) => {
+          const score = (f) =>
+            Math.abs(weightOfStyle(f.style) - wantWeight) +
+            (/italic|oblique/i.test(f.style) === wantItalic ? 0 : 1000);
+          return score(x) - score(y);
+        });
+    for (const candidate of ranked.slice(0, 3)) {
+      try {
+        await figma.loadFontAsync(candidate);
+        // "Semi Bold" vs "SemiBold" is the same font, spelled the family's way.
+        const same = normalizeStyleName(candidate.style) === normalizeStyleName(style);
+        return same
+          ? { fontName: candidate }
+          : {
+              fontName: candidate,
+              warning: `Font "${family} ${style}" is not available; used "${candidate.family} ${candidate.style}" instead.`,
+            };
+      } catch (error) {
+        // try the next candidate
+      }
+    }
+  }
+
+  const fallback = { family: "Inter", style: styleForWeight(wantedWeightOrRegular(style)) };
+  try {
+    await figma.loadFontAsync(fallback);
+  } catch (error) {
+    fallback.style = "Regular";
+    await figma.loadFontAsync(fallback);
+  }
+  return {
+    fontName: fallback,
+    warning: `Font "${family} ${style}" is not available in this Figma (not installed and not a Google font); fell back to "${fallback.family} ${fallback.style}". Install the font or pick one from Figma's font list.`,
+  };
+}
+
+function wantedWeightOrRegular(style) {
+  const w = weightOfStyle(style);
+  return FONT_WEIGHT_STYLES[w] ? w : 400;
+}
+
+// Loads every font used in node.characters[start..end) (or the node font when empty).
+async function loadFontsInRange(node, start, end) {
+  if (node.characters.length === 0 || start >= end) {
+    if (node.fontName !== figma.mixed) await figma.loadFontAsync(node.fontName);
+    return;
+  }
+  const fonts = node.getRangeAllFontNames(start, end);
+  for (const f of fonts) await figma.loadFontAsync(f);
+}
+
+// --- Rotation ---
+
+// Rotates a node to `degrees` around its centre (Figma pivots on the top-left).
+async function setRotation(params) {
+  const { nodeId, degrees } = params || {};
+  if (!nodeId) throw new Error("Missing nodeId parameter");
+  if (typeof degrees !== "number" || !isFinite(degrees)) {
+    throw new Error("Missing or invalid degrees parameter");
+  }
+  const node = await figma.getNodeByIdAsync(nodeId);
+  if (!node) throw new Error(`Node not found with ID: ${nodeId}`);
+  if (!("rotation" in node) || !("relativeTransform" in node)) {
+    throw new Error(`Node can't be rotated: ${node.type}`);
+  }
+
+  const centreOf = (n) => {
+    const t = n.relativeTransform;
+    const hw = n.width / 2;
+    const hh = n.height / 2;
+    return {
+      x: t[0][0] * hw + t[0][1] * hh + t[0][2],
+      y: t[1][0] * hw + t[1][1] * hh + t[1][2],
+    };
+  };
+
+  const before = centreOf(node);
+  const previousRotation = node.rotation;
+  node.rotation = degrees;
+  const after = centreOf(node);
+  node.x = node.x + (before.x - after.x);
+  node.y = node.y + (before.y - after.y);
+  const centre = centreOf(node);
+
+  return {
+    id: node.id,
+    name: node.name,
+    previousRotation,
+    rotation: node.rotation,
+    x: node.x,
+    y: node.y,
+    centre,
+  };
+}
+
+// --- Text ---
+
+async function setTextStyle(params) {
+  const {
+    nodeId,
+    fontFamily,
+    fontStyle,
+    fontWeight,
+    fontSize,
+    lineHeight,
+    letterSpacing,
+    textAlign,
+  } = params || {};
+  if (!nodeId) throw new Error("Missing nodeId parameter");
+  const node = await figma.getNodeByIdAsync(nodeId);
+  if (!node) throw new Error(`Node not found with ID: ${nodeId}`);
+  if (node.type !== "TEXT") throw new Error(`Node is ${node.type}, not TEXT: ${nodeId}`);
+
+  const length = node.characters.length;
+  await loadFontsInRange(node, 0, length);
+
+  let fontWarning;
+  if (fontFamily || fontStyle || fontWeight) {
+    const current =
+      node.fontName !== figma.mixed
+        ? node.fontName
+        : length > 0
+          ? node.getRangeFontName(0, 1)
+          : { family: "Inter", style: "Regular" };
+    const family = fontFamily || current.family;
+    const style = fontStyle || (fontWeight ? styleForWeight(fontWeight) : current.style);
+    const loaded = await loadFontWithFallback(family, style);
+    fontWarning = loaded.warning;
+    if (length > 0) node.setRangeFontName(0, length, loaded.fontName);
+    else node.fontName = loaded.fontName;
+  }
+  if (fontSize !== undefined) node.fontSize = fontSize;
+  if (lineHeight !== undefined) node.lineHeight = lineHeight;
+  if (letterSpacing !== undefined) node.letterSpacing = letterSpacing;
+  if (textAlign !== undefined) node.textAlignHorizontal = textAlign;
+
+  return {
+    id: node.id,
+    name: node.name,
+    fontName: node.fontName === figma.mixed ? "mixed" : node.fontName,
+    fontSize: node.fontSize === figma.mixed ? "mixed" : node.fontSize,
+    lineHeight: node.lineHeight === figma.mixed ? "mixed" : node.lineHeight,
+    letterSpacing: node.letterSpacing === figma.mixed ? "mixed" : node.letterSpacing,
+    textAlign: node.textAlignHorizontal,
+    fontWarning,
+  };
+}
+
+async function setTextRangeFill(params) {
+  const { nodeId, ranges } = params || {};
+  if (!nodeId) throw new Error("Missing nodeId parameter");
+  if (!Array.isArray(ranges) || ranges.length === 0) throw new Error("Missing ranges parameter");
+  const node = await figma.getNodeByIdAsync(nodeId);
+  if (!node) throw new Error(`Node not found with ID: ${nodeId}`);
+  if (node.type !== "TEXT") throw new Error(`Node is ${node.type}, not TEXT: ${nodeId}`);
+
+  const length = node.characters.length;
+  for (const range of ranges) {
+    if (!(range.start >= 0) || !(range.end > range.start) || range.end > length) {
+      throw new Error(
+        `Range ${range.start}..${range.end} is outside the text (length ${length}); need 0 <= start < end <= ${length}`
+      );
+    }
+  }
+  const applied = [];
+  for (const range of ranges) {
+    await loadFontsInRange(node, range.start, range.end);
+    const c = range.color || {};
+    node.setRangeFills(range.start, range.end, [
+      {
+        type: "SOLID",
+        color: { r: Number(c.r) || 0, g: Number(c.g) || 0, b: Number(c.b) || 0 },
+        opacity: c.a !== undefined ? c.a : 1,
+      },
+    ]);
+    applied.push({
+      start: range.start,
+      end: range.end,
+      text: node.characters.slice(range.start, range.end),
+      color: rgbaToHex({ r: c.r, g: c.g, b: c.b, a: c.a !== undefined ? c.a : 1 }),
+    });
+  }
+  return { id: node.id, name: node.name, ranges: applied };
+}
+
+
+// Text: a real hyperlink on the whole text (or start..end), clickable in the editor.
+// Other nodes: an "open link" on-click prototype action (works in Present / view mode).
+async function setHyperlink(params) {
+  const { nodeId, url, start, end, underline } = params || {};
+  if (!nodeId) throw new Error("Missing nodeId parameter");
+  const node = await figma.getNodeByIdAsync(nodeId);
+  if (!node) throw new Error(`Node not found with ID: ${nodeId}`);
+  if (node.type === "TEXT") {
+    const s = typeof start === "number" ? start : 0;
+    const e = typeof end === "number" ? end : node.characters.length;
+    const fonts = node.getRangeAllFontNames(s, e);
+    for (const f of fonts) await figma.loadFontAsync(f);
+    node.setRangeHyperlink(s, e, url ? { type: "URL", value: url } : null);
+    if (underline !== false && url) node.setRangeTextDecoration(s, e, "UNDERLINE");
+    return { id: node.id, name: node.name, type: "TEXT", url: url || null, start: s, end: e };
+  }
+  if (!("setReactionsAsync" in node)) throw new Error(`Node can't take a link: ${node.type}`);
+  const others = (node.reactions || []).filter((r) => !(r.trigger && r.trigger.type === "ON_CLICK"));
+  const reactions = url
+    ? others.concat([{ trigger: { type: "ON_CLICK" }, actions: [{ type: "URL", url, openInNewTab: true }] }])
+    : others;
+  await node.setReactionsAsync(reactions);
+  return { id: node.id, name: node.name, type: node.type, url: url || null, prototypeAction: true };
+}
 
 async function getDocumentInfo() {
   await figma.currentPage.loadAsync();
@@ -820,27 +1171,18 @@ async function createRectangle(params) {
     height = 100,
     name = "Rectangle",
     parentId,
+    pageId,
   } = params || {};
+
+  // Resolve the parent first so a bad parentId/pageId leaves no stray node.
+  const parentNode = await resolveCreateParent(parentId, pageId);
 
   const rect = figma.createRectangle();
   rect.x = x;
   rect.y = y;
   rect.resize(width, height);
   rect.name = name;
-
-  // If parentId is provided, append to that node, otherwise append to current page
-  if (parentId) {
-    const parentNode = await figma.getNodeByIdAsync(parentId);
-    if (!parentNode) {
-      throw new Error(`Parent node not found with ID: ${parentId}`);
-    }
-    if (!("appendChild" in parentNode)) {
-      throw new Error(`Parent node does not support children: ${parentId}`);
-    }
-    parentNode.appendChild(rect);
-  } else {
-    figma.currentPage.appendChild(rect);
-  }
+  parentNode.appendChild(rect);
 
   return {
     id: rect.id,
@@ -850,6 +1192,8 @@ async function createRectangle(params) {
     width: rect.width,
     height: rect.height,
     parentId: rect.parent ? rect.parent.id : undefined,
+    pageId: pageInfoOf(rect).pageId,
+    pageName: pageInfoOf(rect).pageName,
   };
 }
 
@@ -861,6 +1205,7 @@ async function createFrame(params) {
     height = 100,
     name = "Frame",
     parentId,
+    pageId,
     fillColor,
     strokeColor,
     strokeWeight,
@@ -880,16 +1225,7 @@ async function createFrame(params) {
   // Resolve the parent and validate sizing BEFORE creating anything, so a bad
   // request fails with a clear message and never leaves a stray frame behind.
   // A page (the default parent) has no layoutMode, so it counts as non-auto-layout.
-  let parentNode = figma.currentPage;
-  if (parentId) {
-    parentNode = await figma.getNodeByIdAsync(parentId);
-    if (!parentNode) {
-      throw new Error(`Parent node not found with ID: ${parentId}`);
-    }
-    if (!("appendChild" in parentNode)) {
-      throw new Error(`Parent node does not support children: ${parentId}`);
-    }
-  }
+  const parentNode = await resolveCreateParent(parentId, pageId);
   const parentIsAutoLayout =
     "layoutMode" in parentNode && parentNode.layoutMode !== "NONE";
   if (layoutSizingHorizontal === "FILL" && !parentIsAutoLayout) {
@@ -1000,6 +1336,8 @@ async function createFrame(params) {
     layoutMode: frame.layoutMode,
     layoutWrap: frame.layoutWrap,
     parentId: frame.parent ? frame.parent.id : undefined,
+    pageId: pageInfoOf(frame).pageId,
+    pageName: pageInfoOf(frame).pageName,
   };
 }
 
@@ -1010,52 +1348,33 @@ async function createText(params) {
     text = "Text",
     fontSize = 14,
     fontWeight = 400,
+    fontFamily,
+    fontStyle,
     fontColor = { r: 0, g: 0, b: 0, a: 1 }, // Default to black
     name = "",
     parentId,
+    pageId,
   } = params || {};
 
-  // Map common font weights to Figma font styles
-  const getFontStyle = (weight) => {
-    switch (weight) {
-      case 100:
-        return "Thin";
-      case 200:
-        return "Extra Light";
-      case 300:
-        return "Light";
-      case 400:
-        return "Regular";
-      case 500:
-        return "Medium";
-      case 600:
-        return "Semi Bold";
-      case 700:
-        return "Bold";
-      case 800:
-        return "Extra Bold";
-      case 900:
-        return "Black";
-      default:
-        return "Regular";
-    }
-  };
+  // Resolve the parent first so a bad parentId/pageId leaves no stray node.
+  const parentNode = await resolveCreateParent(parentId, pageId);
+
+  const family = fontFamily || "Inter";
+  const style = fontStyle || styleForWeight(fontWeight);
+  // Falls back to the closest style of the family, then Inter, with a warning.
+  const loaded = await loadFontWithFallback(family, style);
 
   const textNode = figma.createText();
   textNode.x = x;
   textNode.y = y;
   textNode.name = name || text;
   try {
-    await figma.loadFontAsync({
-      family: "Inter",
-      style: getFontStyle(fontWeight),
-    });
-    textNode.fontName = { family: "Inter", style: getFontStyle(fontWeight) };
+    textNode.fontName = loaded.fontName;
     textNode.fontSize = parseInt(fontSize);
   } catch (error) {
     console.error("Error setting font size", error);
   }
-  setCharacters(textNode, text);
+  await setCharacters(textNode, text);
 
   // Set text color
   const paintStyle = {
@@ -1069,19 +1388,7 @@ async function createText(params) {
   };
   textNode.fills = [paintStyle];
 
-  // If parentId is provided, append to that node, otherwise append to current page
-  if (parentId) {
-    const parentNode = await figma.getNodeByIdAsync(parentId);
-    if (!parentNode) {
-      throw new Error(`Parent node not found with ID: ${parentId}`);
-    }
-    if (!("appendChild" in parentNode)) {
-      throw new Error(`Parent node does not support children: ${parentId}`);
-    }
-    parentNode.appendChild(textNode);
-  } else {
-    figma.currentPage.appendChild(textNode);
-  }
+  parentNode.appendChild(textNode);
 
   return {
     id: textNode.id,
@@ -1097,6 +1404,9 @@ async function createText(params) {
     fontName: textNode.fontName,
     fills: textNode.fills,
     parentId: textNode.parent ? textNode.parent.id : undefined,
+    pageId: pageInfoOf(textNode).pageId,
+    pageName: pageInfoOf(textNode).pageName,
+    fontWarning: loaded.warning,
   };
 }
 
@@ -1353,7 +1663,7 @@ async function createSection(params) {
 }
 
 async function setParent(params) {
-  const { nodeId, parentId, x, y, index } = params || {};
+  const { nodeId, parentId, x, y, index, absolute } = params || {};
 
   if (!nodeId) {
     throw new Error("Missing nodeId parameter");
@@ -1386,11 +1696,12 @@ async function setParent(params) {
     ancestor = ancestor.parent;
   }
 
-  // Capture the absolute position so it can be preserved across the move
-  const hasAbsolute = "absoluteTransform" in node;
-  const absoluteX = hasAbsolute ? node.absoluteTransform[0][2] : undefined;
-  const absoluteY = hasAbsolute ? node.absoluteTransform[1][2] : undefined;
+  // Capture the page position so it can be preserved across the move
+  const before = absolutePositionOf(node);
 
+  if (parentNode.type === "PAGE" && typeof parentNode.loadAsync === "function") {
+    await parentNode.loadAsync();
+  }
   if (index !== undefined) {
     parentNode.insertChild(index, node);
   } else {
@@ -1398,15 +1709,16 @@ async function setParent(params) {
   }
 
   if (x !== undefined && y !== undefined) {
-    node.x = x;
-    node.y = y;
-  } else if (hasAbsolute && "x" in node) {
-    const parentAbsoluteX =
-      "absoluteTransform" in parentNode ? parentNode.absoluteTransform[0][2] : 0;
-    const parentAbsoluteY =
-      "absoluteTransform" in parentNode ? parentNode.absoluteTransform[1][2] : 0;
-    node.x = absoluteX - parentAbsoluteX;
-    node.y = absoluteY - parentAbsoluteY;
+    if (absolute) {
+      placeAtPagePosition(node, x, y);
+    } else {
+      node.x = x;
+      node.y = y;
+    }
+  } else if (before && "x" in node) {
+    // Converts through the new parent's absoluteTransform (handles groups,
+    // nested and rotated frames, not only the parent's translation).
+    placeAtPagePosition(node, before.x, before.y);
   }
 
   return {
@@ -1416,12 +1728,16 @@ async function setParent(params) {
     parentName: parentNode.name,
     x: "x" in node ? node.x : undefined,
     y: "y" in node ? node.y : undefined,
+    absoluteX: absolutePositionOf(node) ? absolutePositionOf(node).x : undefined,
+    absoluteY: absolutePositionOf(node) ? absolutePositionOf(node).y : undefined,
     index: parentNode.children.indexOf(node),
+    pageId: pageInfoOf(node).pageId,
+    pageName: pageInfoOf(node).pageName,
   };
 }
 
 async function moveNode(params) {
-  const { nodeId, x, y } = params || {};
+  const { nodeId, x, y, absolute } = params || {};
 
   if (!nodeId) {
     throw new Error("Missing nodeId parameter");
@@ -1440,14 +1756,21 @@ async function moveNode(params) {
     throw new Error(`Node does not support position: ${nodeId}`);
   }
 
-  node.x = x;
-  node.y = y;
+  if (absolute) {
+    placeAtPagePosition(node, x, y);
+  } else {
+    node.x = x;
+    node.y = y;
+  }
 
+  const abs = absolutePositionOf(node);
   return {
     id: node.id,
     name: node.name,
     x: node.x,
     y: node.y,
+    absoluteX: abs ? abs.x : undefined,
+    absoluteY: abs ? abs.y : undefined,
   };
 }
 
@@ -2176,7 +2499,7 @@ async function combineAsVariants(params) {
 }
 
 async function cloneNode(params) {
-  const { nodeId, x, y } = params || {};
+  const { nodeId, x, y, parentId, absolute } = params || {};
 
   if (!nodeId) {
     throw new Error("Missing nodeId parameter");
@@ -2187,32 +2510,74 @@ async function cloneNode(params) {
     throw new Error(`Node not found with ID: ${nodeId}`);
   }
 
-  // Clone the node
-  const clone = node.clone();
-
-  // If x and y are provided, move the clone to that position
-  if (x !== undefined && y !== undefined) {
-    if (!("x" in clone) || !("y" in clone)) {
-      throw new Error(`Cloned node does not support position: ${nodeId}`);
+  // Resolve the target parent before cloning so a bad parentId leaves no stray clone.
+  let targetParent = null;
+  if (parentId) {
+    targetParent = await figma.getNodeByIdAsync(parentId);
+    if (!targetParent) {
+      throw new Error(`Parent node not found with ID: ${parentId}`);
     }
-    clone.x = x;
-    clone.y = y;
+    if (!("appendChild" in targetParent)) {
+      throw new Error(`Parent node does not support children: ${parentId}`);
+    }
+    let ancestor = targetParent;
+    while (ancestor) {
+      if (ancestor.id === node.id) {
+        throw new Error("Cannot put a clone inside the node being cloned");
+      }
+      ancestor = ancestor.parent;
+    }
+    if (targetParent.type === "PAGE" && typeof targetParent.loadAsync === "function") {
+      await targetParent.loadAsync();
+    }
   }
 
-  // Add the clone to the same parent as the original node
-  if (node.parent) {
+  const hasPosition = x !== undefined && y !== undefined;
+  const originalPosition = absolutePositionOf(node);
+
+  // Clone the node
+  const clone = node.clone();
+  if (hasPosition && (!("x" in clone) || !("y" in clone))) {
+    clone.remove();
+    throw new Error(`Cloned node does not support position: ${nodeId}`);
+  }
+
+  if (targetParent) {
+    targetParent.appendChild(clone);
+    if (!hasPosition && originalPosition && "x" in clone) {
+      // Same page position as the original, now inside the new parent.
+      placeAtPagePosition(clone, originalPosition.x, originalPosition.y);
+    }
+  } else if (node.parent) {
+    // Default: the same parent as the original node
     node.parent.appendChild(clone);
   } else {
     figma.currentPage.appendChild(clone);
   }
 
+  if (hasPosition) {
+    if (absolute) {
+      placeAtPagePosition(clone, x, y);
+    } else {
+      clone.x = x;
+      clone.y = y;
+    }
+  }
+
+  const abs = absolutePositionOf(clone);
   return {
     id: clone.id,
     name: clone.name,
     x: "x" in clone ? clone.x : undefined,
     y: "y" in clone ? clone.y : undefined,
+    absoluteX: abs ? abs.x : undefined,
+    absoluteY: abs ? abs.y : undefined,
     width: "width" in clone ? clone.width : undefined,
     height: "height" in clone ? clone.height : undefined,
+    parentId: clone.parent ? clone.parent.id : undefined,
+    parentName: clone.parent ? clone.parent.name : undefined,
+    pageId: pageInfoOf(clone).pageId,
+    pageName: pageInfoOf(clone).pageName,
   };
 }
 
