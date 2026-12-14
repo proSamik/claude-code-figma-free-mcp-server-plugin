@@ -877,6 +877,25 @@ server.tool(
   }
 );
 server.tool(
+  "set_hyperlink",
+  "Link a node to a URL. Text: a real hyperlink on the whole text (or the start..end character range), underlined by default, clickable in the Figma editor. Any other node (rectangle, frame, image): an on-click 'open link' prototype action, which works in Present / view mode. Pass an empty url to remove the link.",
+  {
+    nodeId: z.string().describe("The ID of the node to link"),
+    url: z.string().describe("The URL to open (empty string removes the link)"),
+    start: z.number().int().min(0).optional().describe("Text only: first character of the range (default 0)"),
+    end: z.number().int().min(0).optional().describe("Text only: end of the range, exclusive (default: text length)"),
+    underline: z.boolean().optional().describe("Text only: underline the linked range (default true)")
+  },
+  async ({ nodeId, url, start, end, underline }) => {
+    try {
+      const result = await sendCommandToFigma("set_hyperlink", { nodeId, url, start, end, underline });
+      return { content: [{ type: "text", text: JSON.stringify(result) }] };
+    } catch (error) {
+      return { content: [{ type: "text", text: `Error setting hyperlink: ${error instanceof Error ? error.message : String(error)}` }] };
+    }
+  }
+);
+server.tool(
   "set_stroke_color",
   "Set the stroke color of a node in Figma",
   {
