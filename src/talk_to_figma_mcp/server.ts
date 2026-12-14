@@ -7,6 +7,15 @@ import WebSocket from "ws";
 import { v4 as uuidv4 } from "uuid";
 import { readFile } from "fs/promises";
 import { BulkExportManager, BulkExportEvent, BulkExportFormat } from "./bulk_export.js";
+import { prepareImageForFigma, MAX_RELAY_BASE64_LENGTH, FIGMA_MAX_IMAGE_SIDE } from "./image_resize.js";
+import {
+  normalizeTextRangeFills,
+  parseLetterSpacing,
+  parseLineHeight,
+  type FigmaLetterSpacing,
+  type FigmaLineHeight,
+  type TextRangeFill,
+} from "./text_params.js";
 import { escapeForLog, isValidChannelName } from "../channel";
 
 // Define TypeScript interfaces for Figma responses
@@ -294,6 +303,11 @@ server.tool(
   }
 );
 
+// " on page "Name" (id)" for results that report where a node landed.
+function pageNote(result: { pageId?: string; pageName?: string } | null | undefined): string {
+  return result && result.pageId ? ` on page "${result.pageName}" (${result.pageId})` : "";
+}
+
 function rgbaToHex(color: any): string {
   // skip if color is already hex
   if (color.startsWith('#')) {
@@ -449,10 +463,10 @@ server.tool(
 // Create Rectangle Tool
 server.tool(
   "create_rectangle",
-  "Create a new rectangle in Figma",
+  "Create a new rectangle in Figma. Without parentId it lands on the page given by pageId, else on the page open in Figma; the result always includes pageId/pageName.",
   {
-    x: z.number().describe("X position"),
-    y: z.number().describe("Y position"),
+    x: z.number().describe("X position (relative to the parent)"),
+    y: z.number().describe("Y position (relative to the parent)"),
     width: z.number().describe("Width of the rectangle"),
     height: z.number().describe("Height of the rectangle"),
     name: z.string().optional().describe("Optional name for the rectangle"),
@@ -460,8 +474,12 @@ server.tool(
       .string()
       .optional()
       .describe("Optional parent node ID to append the rectangle to"),
+    pageId: z
+      .string()
+      .optional()
+      .describe("Optional page ID to create on when there is no parentId (default: the page open in Figma)"),
   },
-  async ({ x, y, width, height, name, parentId }: any) => {
+  async ({ x, y, width, height, name, parentId, pageId }: any) => {
     try {
       const result = await sendCommandToFigma("create_rectangle", {
         x,
@@ -470,6 +488,7 @@ server.tool(
         height,
         name: name || "Rectangle",
         parentId,
+        pageId,
       });
       return {
         content: [
@@ -496,10 +515,10 @@ server.tool(
 // Create Frame Tool
 server.tool(
   "create_frame",
-  "Create a new frame in Figma",
+  "Create a new frame in Figma. Without parentId it lands on the page given by pageId, else on the page open in Figma; the result always names the page it landed on.",
   {
-    x: z.number().describe("X position"),
-    y: z.number().describe("Y position"),
+    x: z.number().describe("X position (relative to the parent)"),
+    y: z.number().describe("Y position (relative to the parent)"),
     width: z.number().describe("Width of the frame"),
     height: z.number().describe("Height of the frame"),
     name: z.string().optional().describe("Optional name for the frame"),
@@ -507,6 +526,10 @@ server.tool(
       .string()
       .optional()
       .describe("Optional parent node ID to append the frame to"),
+    pageId: z
+      .string()
+      .optional()
+      .describe("Optional page ID to create on when there is no parentId (default: the page open in Figma)"),
     fillColor: z
       .object({
         r: z.number().min(0).max(1).describe("Red component (0-1)"),
@@ -561,6 +584,7 @@ server.tool(
     height,
     name,
     parentId,
+    pageId,
     fillColor,
     strokeColor,
     strokeWeight,
@@ -584,6 +608,7 @@ server.tool(
         height,
         name: name || "Frame",
         parentId,
+        pageId,
         fillColor: fillColor || { r: 1, g: 1, b: 1, a: 1 },
         strokeColor: strokeColor,
         strokeWeight: strokeWeight,
@@ -599,12 +624,12 @@ server.tool(
         layoutSizingVertical,
         itemSpacing
       });
-      const typedResult = result as { name: string; id: string };
+      const typedResult = result as { name: string; id: string; pageId?: string; pageName?: string };
       return {
         content: [
           {
             type: "text",
-            text: `Created frame "${typedResult.name}" with ID: ${typedResult.id}. Use the ID as the parentId to appendChild inside this frame.`,
+            text: `Created frame "${typedResult.name}" with ID: ${typedResult.id}${pageNote(typedResult)}. Use the ID as the parentId to appendChild inside this frame.`,
           },
         ],
       };
@@ -625,16 +650,24 @@ server.tool(
 // Create Text Tool
 server.tool(
   "create_text",
-  "Create a new text element in Figma",
+  "Create a new text element in Figma. Any installed or Google font via fontFamily + fontStyle (e.g. \"Montserrat\", \"Bold\"); default Inter. If the font can't be loaded it falls back (closest style of the family, else Inter) and the result says so. Without parentId the text lands on pageId, else on the page open in Figma; the result always names the page. Use set_text_style later for size, line height, letter spacing and alignment.",
   {
-    x: z.number().describe("X position"),
-    y: z.number().describe("Y position"),
+    x: z.number().describe("X position (relative to the parent)"),
+    y: z.number().describe("Y position (relative to the parent)"),
     text: z.string().describe("Text content"),
     fontSize: z.number().optional().describe("Font size (default: 14)"),
     fontWeight: z
       .number()
       .optional()
-      .describe("Font weight (e.g., 400 for Regular, 700 for Bold)"),
+      .describe("Font weight (e.g., 400 for Regular, 700 for Bold); used to pick the style when fontStyle is not given"),
+    fontFamily: z
+      .string()
+      .optional()
+      .describe("Font family, e.g. \"Montserrat\" or \"SF Pro Display\" (default: Inter)"),
+    fontStyle: z
+      .string()
+      .optional()
+      .describe("Font style name as Figma lists it, e.g. \"Bold\", \"Semi Bold\", \"Italic\" (overrides fontWeight)"),
     fontColor: z
       .object({
         r: z.number().min(0).max(1).describe("Red component (0-1)"),
@@ -657,8 +690,12 @@ server.tool(
       .string()
       .optional()
       .describe("Optional parent node ID to append the text to"),
+    pageId: z
+      .string()
+      .optional()
+      .describe("Optional page ID to create on when there is no parentId (default: the page open in Figma)"),
   },
-  async ({ x, y, text, fontSize, fontWeight, fontColor, name, parentId }: any) => {
+  async ({ x, y, text, fontSize, fontWeight, fontFamily, fontStyle, fontColor, name, parentId, pageId }: any) => {
     try {
       const result = await sendCommandToFigma("create_text", {
         x,
@@ -666,16 +703,28 @@ server.tool(
         text,
         fontSize: fontSize || 14,
         fontWeight: fontWeight || 400,
+        fontFamily,
+        fontStyle,
         fontColor: fontColor || { r: 0, g: 0, b: 0, a: 1 },
         name: name || "Text",
         parentId,
+        pageId,
       });
-      const typedResult = result as { name: string; id: string };
+      const typedResult = result as {
+        name: string;
+        id: string;
+        pageId?: string;
+        pageName?: string;
+        fontName?: { family: string; style: string };
+        fontWarning?: string;
+      };
+      const font = typedResult.fontName ? ` in ${typedResult.fontName.family} ${typedResult.fontName.style}` : "";
+      const warning = typedResult.fontWarning ? `\nWARNING: ${typedResult.fontWarning}` : "";
       return {
         content: [
           {
             type: "text",
-            text: `Created text "${typedResult.name}" with ID: ${typedResult.id}`,
+            text: `Created text "${typedResult.name}" with ID: ${typedResult.id}${font}${pageNote(typedResult)}${warning}`,
           },
         ],
       };
@@ -755,6 +804,83 @@ server.tool(
   }
 );
 
+// Set Text Style Tool
+server.tool(
+  "set_text_style",
+  "Change the typography of an existing text node (whole text): font family/style (any installed or Google font, e.g. \"Montserrat\" + \"Bold\"), font size, line height, letter spacing and horizontal alignment. All options are optional; only the ones given change. If the font can't be loaded it falls back (closest style of the family, else Inter) and the result carries a warning. For colour on part of the text use set_text_range_fill.",
+  {
+    nodeId: z.string().describe("The ID of the text node"),
+    fontFamily: z.string().optional().describe("Font family, e.g. \"Montserrat\" (default: keep the current family)"),
+    fontStyle: z
+      .string()
+      .optional()
+      .describe("Font style name, e.g. \"Bold\", \"Semi Bold\", \"Italic\" (default: from fontWeight, else keep the current style)"),
+    fontWeight: z.number().optional().describe("Font weight 100-900, used to pick the style when fontStyle is not given"),
+    fontSize: z.number().positive().optional().describe("Font size in px"),
+    lineHeight: z
+      .union([z.number(), z.string()])
+      .optional()
+      .describe("Line height: a number (px), \"40px\", \"120%\" or \"AUTO\""),
+    letterSpacing: z
+      .union([z.number(), z.string()])
+      .optional()
+      .describe("Letter spacing: a number (px), \"1px\" or \"-2%\" (percent of the font size)"),
+    textAlign: z
+      .enum(["LEFT", "CENTER", "RIGHT", "JUSTIFIED"])
+      .optional()
+      .describe("Horizontal text alignment"),
+  },
+  async ({ nodeId, fontFamily, fontStyle, fontWeight, fontSize, lineHeight, letterSpacing, textAlign }: any) => {
+    try {
+      const params: CommandParams["set_text_style"] = { nodeId, fontFamily, fontStyle, fontWeight, fontSize, textAlign };
+      if (lineHeight !== undefined) params.lineHeight = parseLineHeight(lineHeight);
+      if (letterSpacing !== undefined) params.letterSpacing = parseLetterSpacing(letterSpacing);
+      const result = (await sendCommandToFigma("set_text_style", params)) as any;
+      const warning = result && result.fontWarning ? `\nWARNING: ${result.fontWarning}` : "";
+      return { content: [{ type: "text", text: `${JSON.stringify(result)}${warning}` }] };
+    } catch (error) {
+      return { content: [{ type: "text", text: `Error setting text style: ${error instanceof Error ? error.message : String(error)}` }] };
+    }
+  }
+);
+
+// Set Text Range Fill Tool
+server.tool(
+  "set_text_range_fill",
+  "Colour part of a text node: characters start..end (end exclusive, 0-based) get a solid RGBA fill, the rest keeps its colour. Pass one range (start, end, r, g, b, a) or several at once in ranges. Fonts in the range are loaded automatically.",
+  {
+    nodeId: z.string().describe("The ID of the text node"),
+    start: z.number().int().min(0).optional().describe("First character of the range (0-based)"),
+    end: z.number().int().min(1).optional().describe("End of the range, exclusive"),
+    r: z.number().min(0).max(1).optional().describe("Red component (0-1)"),
+    g: z.number().min(0).max(1).optional().describe("Green component (0-1)"),
+    b: z.number().min(0).max(1).optional().describe("Blue component (0-1)"),
+    a: z.number().min(0).max(1).optional().describe("Alpha component (0-1, default 1)"),
+    ranges: z
+      .array(
+        z.object({
+          start: z.number().int().min(0),
+          end: z.number().int().min(1),
+          r: z.number().min(0).max(1),
+          g: z.number().min(0).max(1),
+          b: z.number().min(0).max(1),
+          a: z.number().min(0).max(1).optional(),
+        })
+      )
+      .optional()
+      .describe("Several ranges in one call, each { start, end, r, g, b, a? } (instead of start/end/r/g/b)"),
+  },
+  async ({ nodeId, start, end, r, g, b, a, ranges }: any) => {
+    try {
+      const fills = normalizeTextRangeFills({ start, end, r, g, b, a, ranges });
+      const result = await sendCommandToFigma("set_text_range_fill", { nodeId, ranges: fills });
+      return { content: [{ type: "text", text: JSON.stringify(result) }] };
+    } catch (error) {
+      return { content: [{ type: "text", text: `Error setting text range fill: ${error instanceof Error ? error.message : String(error)}` }] };
+    }
+  }
+);
+
 // Set Stroke Color Tool
 server.tool(
   "set_stroke_color",
@@ -801,21 +927,28 @@ server.tool(
 // Move Node Tool
 server.tool(
   "move_node",
-  "Move a node to a new position in Figma",
+  "Move a node to a new position in Figma. By default x/y are relative to the node's parent (as Figma's X/Y fields); with absolute: true they are page coordinates (converted through the parent's absoluteTransform), so nodes inside nested or rotated frames land exactly where asked.",
   {
     nodeId: z.string().describe("The ID of the node to move"),
     x: z.number().describe("New X position"),
     y: z.number().describe("New Y position"),
+    absolute: z
+      .boolean()
+      .optional()
+      .describe("Treat x/y as page coordinates instead of parent-relative (default false)"),
   },
-  async ({ nodeId, x, y }: any) => {
+  async ({ nodeId, x, y, absolute }: any) => {
     try {
-      const result = await sendCommandToFigma("move_node", { nodeId, x, y });
-      const typedResult = result as { name: string };
+      const result = await sendCommandToFigma("move_node", { nodeId, x, y, absolute });
+      const typedResult = result as { name: string; x: number; y: number; absoluteX?: number; absoluteY?: number };
+      const where = absolute
+        ? `page position (${x}, ${y}), parent-relative (${typedResult.x}, ${typedResult.y})`
+        : `position (${x}, ${y})`;
       return {
         content: [
           {
             type: "text",
-            text: `Moved node "${typedResult.name}" to position (${x}, ${y})`,
+            text: `Moved node "${typedResult.name}" to ${where}`,
           },
         ],
       };
@@ -833,24 +966,52 @@ server.tool(
   }
 );
 
+// Set Rotation Tool
+server.tool(
+  "set_rotation",
+  "Rotate a node to an absolute angle around its own centre: the visual centre stays where it is (Figma's rotation field alone pivots on the top-left corner). Degrees follow Figma: positive = counter-clockwise, 0 = upright.",
+  {
+    nodeId: z.string().describe("The ID of the node to rotate"),
+    degrees: z.number().finite().describe("Target rotation in degrees (positive = counter-clockwise, as in Figma)"),
+  },
+  async ({ nodeId, degrees }: any) => {
+    try {
+      const result = await sendCommandToFigma("set_rotation", { nodeId, degrees });
+      return { content: [{ type: "text", text: JSON.stringify(result) }] };
+    } catch (error) {
+      return { content: [{ type: "text", text: `Error setting rotation: ${error instanceof Error ? error.message : String(error)}` }] };
+    }
+  }
+);
+
 // Clone Node Tool
 server.tool(
   "clone_node",
-  "Clone an existing node in Figma",
+  "Clone an existing node in Figma. By default the clone stays in the original's parent. With parentId it goes straight into that parent (a frame, group, section, or a page ID to put it on a page), keeping the original's page position unless x/y are given. x/y are relative to the clone's parent, or page coordinates with absolute: true.",
   {
     nodeId: z.string().describe("The ID of the node to clone"),
-    x: z.number().optional().describe("New X position for the clone"),
-    y: z.number().optional().describe("New Y position for the clone")
+    x: z.number().optional().describe("New X position for the clone (relative to its parent)"),
+    y: z.number().optional().describe("New Y position for the clone (relative to its parent)"),
+    parentId: z
+      .string()
+      .optional()
+      .describe("Optional parent for the clone: a frame/group/section ID, or a page ID (default: the original's parent)"),
+    absolute: z
+      .boolean()
+      .optional()
+      .describe("Treat x/y as page coordinates instead of parent-relative (default false)"),
   },
-  async ({ nodeId, x, y }: any) => {
+  async ({ nodeId, x, y, parentId, absolute }: any) => {
     try {
-      const result = await sendCommandToFigma('clone_node', { nodeId, x, y });
-      const typedResult = result as { name: string, id: string };
+      const result = await sendCommandToFigma('clone_node', { nodeId, x, y, parentId, absolute });
+      const typedResult = result as { name: string, id: string, x?: number, y?: number, parentId?: string, parentName?: string, pageId?: string, pageName?: string };
+      const position = typedResult.x !== undefined ? ` at (${typedResult.x}, ${typedResult.y})` : '';
+      const parent = typedResult.parentName ? ` in "${typedResult.parentName}" (${typedResult.parentId})` : '';
       return {
         content: [
           {
             type: "text",
-            text: `Cloned node "${typedResult.name}" with new ID: ${typedResult.id}${x !== undefined && y !== undefined ? ` at position (${x}, ${y})` : ''}`
+            text: `Cloned node "${typedResult.name}" with new ID: ${typedResult.id}${parent}${position}${pageNote(typedResult)}`
           }
         ]
       };
@@ -3014,8 +3175,11 @@ type FigmaCommand =
   | "create_text"
   | "set_fill_color"
   | "set_hyperlink"
+  | "set_text_style"
+  | "set_text_range_fill"
   | "set_stroke_color"
   | "move_node"
+  | "set_rotation"
   | "resize_node"
   | "delete_node"
   | "delete_multiple_nodes"
@@ -3069,6 +3233,7 @@ type CommandParams = {
     height: number;
     name?: string;
     parentId?: string;
+    pageId?: string;
   };
   create_frame: {
     x: number;
@@ -3077,6 +3242,7 @@ type CommandParams = {
     height: number;
     name?: string;
     parentId?: string;
+    pageId?: string;
     fillColor?: { r: number; g: number; b: number; a?: number };
     strokeColor?: { r: number; g: number; b: number; a?: number };
     strokeWeight?: number;
@@ -3087,9 +3253,12 @@ type CommandParams = {
     text: string;
     fontSize?: number;
     fontWeight?: number;
+    fontFamily?: string;
+    fontStyle?: string;
     fontColor?: { r: number; g: number; b: number; a?: number };
     name?: string;
     parentId?: string;
+    pageId?: string;
   };
   set_fill_color: {
     nodeId: string;
@@ -3105,6 +3274,20 @@ type CommandParams = {
     end?: number;
     underline?: boolean;
   };
+  set_text_style: {
+    nodeId: string;
+    fontFamily?: string;
+    fontStyle?: string;
+    fontWeight?: number;
+    fontSize?: number;
+    lineHeight?: FigmaLineHeight;
+    letterSpacing?: FigmaLetterSpacing;
+    textAlign?: "LEFT" | "CENTER" | "RIGHT" | "JUSTIFIED";
+  };
+  set_text_range_fill: {
+    nodeId: string;
+    ranges: TextRangeFill[];
+  };
   set_stroke_color: {
     nodeId: string;
     r: number;
@@ -3117,6 +3300,11 @@ type CommandParams = {
     nodeId: string;
     x: number;
     y: number;
+    absolute?: boolean;
+  };
+  set_rotation: {
+    nodeId: string;
+    degrees: number;
   };
   resize_node: {
     nodeId: string;
@@ -3164,6 +3352,8 @@ type CommandParams = {
     nodeId: string;
     x?: number;
     y?: number;
+    parentId?: string;
+    absolute?: boolean;
   };
   create_component_from_node: {
     nodeIds: string[];
@@ -3240,6 +3430,7 @@ type CommandParams = {
     x?: number;
     y?: number;
     index?: number;
+    absolute?: boolean;
   };
 
 };
@@ -3492,7 +3683,7 @@ function sendCommandToFigma(
 // Set Image Fill Tool
 server.tool(
   "set_image_fill",
-  "Fill a node in Figma with an image from a local file path, a URL, or base64 data (replaces the node's existing fills)",
+  "Fill a node in Figma with an image from a local file path, a URL, or base64 data (replaces the node's existing fills). PNG and JPEG images over Figma's 4096 px limit are downscaled on the server first (aspect kept, EXIF rotation applied); the result reports the original and sent sizes. GIF/WEBP over 4096 px must be resized beforehand.",
   {
     nodeId: z.string().describe("The ID of the node to fill"),
     imagePath: z
@@ -3527,21 +3718,25 @@ server.tool(
         throw new Error("Provide exactly one of imagePath, imageUrl or imageBase64");
       }
 
-      let base64Data: string;
+      let imageBytes: Buffer;
       if (imagePath) {
-        base64Data = (await readFile(imagePath)).toString("base64");
+        imageBytes = await readFile(imagePath);
       } else if (imageUrl) {
         const response = await fetch(imageUrl);
         if (!response.ok) {
           throw new Error(`Failed to fetch image URL (HTTP ${response.status})`);
         }
-        base64Data = Buffer.from(await response.arrayBuffer()).toString("base64");
+        imageBytes = Buffer.from(await response.arrayBuffer());
       } else {
-        base64Data = imageBase64.replace(/^data:[^;,]+;base64,/, "");
+        imageBytes = Buffer.from(imageBase64.replace(/^data:[^;,]+;base64,/, ""), "base64");
       }
 
+      // Figma rejects images over 4096 px on either side: downscale PNG/JPEG here.
+      const prepared = prepareImageForFigma(imageBytes, FIGMA_MAX_IMAGE_SIDE);
+      const base64Data = prepared.bytes.toString("base64");
+
       // Keep well under the websocket relay's default 16MB frame limit
-      if (base64Data.length > 12 * 1024 * 1024) {
+      if (base64Data.length > MAX_RELAY_BASE64_LENGTH) {
         throw new Error(
           "Image is too large to send over the relay (~9MB binary max); downscale it first"
         );
@@ -3558,9 +3753,14 @@ server.tool(
         imageWidth?: number;
         imageHeight?: number;
       };
-      const sizeInfo = typedResult.imageWidth
+      let sizeInfo = typedResult.imageWidth
         ? ` (${typedResult.imageWidth}x${typedResult.imageHeight})`
         : "";
+      if (prepared.resized && prepared.original && prepared.sent) {
+        sizeInfo += `; downscaled from ${prepared.original.width}x${prepared.original.height} to ${prepared.sent.width}x${prepared.sent.height} ${prepared.format.toUpperCase()} (Figma max ${FIGMA_MAX_IMAGE_SIDE} px)`;
+      } else if (prepared.original) {
+        sizeInfo += `; original ${prepared.original.width}x${prepared.original.height}, sent unchanged`;
+      }
       return {
         content: [
           {
@@ -3664,20 +3864,24 @@ server.tool(
 // Set Parent Tool
 server.tool(
   "set_parent",
-  "Move a node into a new parent node (e.g. a section, frame or group). Preserves the node's absolute position unless x/y are provided",
+  "Move a node into a new parent node (e.g. a section, frame, group or a page). Preserves the node's page position unless x/y are provided; x/y are relative to the new parent, or page coordinates with absolute: true",
   {
     nodeId: z.string().describe("The ID of the node to move"),
     parentId: z
       .string()
       .describe("The ID of the new parent node (must support children, e.g. a section, frame or group)"),
-    x: z.number().optional().describe("Optional X position relative to the new parent"),
-    y: z.number().optional().describe("Optional Y position relative to the new parent"),
+    x: z.number().optional().describe("Optional X position relative to the new parent (page X with absolute: true)"),
+    y: z.number().optional().describe("Optional Y position relative to the new parent (page Y with absolute: true)"),
     index: z
       .number()
       .optional()
       .describe("Optional child index to insert at (default: appended as last child)"),
+    absolute: z
+      .boolean()
+      .optional()
+      .describe("Treat x/y as page coordinates instead of parent-relative (default false)"),
   },
-  async ({ nodeId, parentId, x, y, index }: any) => {
+  async ({ nodeId, parentId, x, y, index, absolute }: any) => {
     try {
       const result = await sendCommandToFigma("set_parent", {
         nodeId,
@@ -3685,6 +3889,7 @@ server.tool(
         x,
         y,
         index,
+        absolute,
       });
       const typedResult = result as {
         name: string;
